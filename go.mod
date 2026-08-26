@@ -5,7 +5,7 @@ go 1.25.0
 require (
 	connectrpc.com/connect v1.20.0
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/pmapacom/proto/gen/go v0.1.0
+	github.com/pmapacom/proto/gen/go v0.0.0
 )
 
 require (
@@ -16,3 +16,5 @@ require (
 	golang.org/x/text v0.40.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+replace github.com/pmapacom/proto/gen/go => ../proto/gen/go
