@@ -23,6 +23,9 @@ import (
 var (
 	resetMu   sync.Mutex
 	resetDone = map[string]bool{}
+
+	extOnce sync.Once
+	extErr  error
 )
 
 // SchemaURL ensures a schema named `schema` exists on the database at baseURL
@@ -45,6 +48,10 @@ func SchemaURL(ctx context.Context, baseURL, schema string) (string, error) {
 	}
 	defer admin.Close()
 
+	if err := ensureExtensions(ctx, admin); err != nil {
+		return "", err
+	}
+
 	resetMu.Lock()
 	first := !resetDone[schema]
 	resetDone[schema] = true
@@ -66,7 +73,41 @@ func SchemaURL(ctx context.Context, baseURL, schema string) (string, error) {
 	// pool opens (verified: `SHOW search_path` reflects it, unqualified DDL lands
 	// in this schema). url.Values encodes the space and '=' safely.
 	q := u.Query()
-	q.Set("options", "-c search_path="+schema)
+	q.Set("options", "-c search_path="+schema+",public")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+// ensureExtensions installs the project's Postgres extensions into `public`
+// once per test binary, mirroring env/db/external/extensions.sql (which the
+// admin runs per database in production). pg_trgm (message body search) and
+// btree_gist (stay booking exclusion constraints) must sit in a schema every
+// per-package schema can reach. SchemaURL isolates each package behind its own
+// search_path with `public` appended as the shared fallback, so the extensions
+// belong in `public`: a per-package schema is dropped (DROP SCHEMA ... CASCADE)
+// at the start of each run and would otherwise take the extension with it.
+// Relocating any extension a previous run left in another schema keeps the set
+// stable across runs. sync.Once makes this safe under the parallel `go test`
+// that drives different packages concurrently.
+func ensureExtensions(ctx context.Context, admin *pgxpool.Pool) error {
+	extOnce.Do(func() {
+		const stmt = `
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
+DO $$
+DECLARE r record;
+BEGIN
+	FOR r IN
+		SELECT e.extname
+		FROM pg_extension e
+		JOIN pg_namespace n ON n.oid = e.extnamespace
+		WHERE e.extname IN ('pg_trgm', 'btree_gist')
+		  AND n.nspname <> 'public'
+	LOOP
+		EXECUTE format('ALTER EXTENSION %I SET SCHEMA public', r.extname);
+	END LOOP;
+END $$;`
+		_, extErr = admin.Exec(ctx, stmt)
+	})
+	return extErr
 }
