@@ -185,3 +185,68 @@ func TestMigrateBadSQL(t *testing.T) {
 		t.Fatal("expected error from an invalid migration statement")
 	}
 }
+
+func TestMigrateRollsBackSchemaAndVersions(t *testing.T) {
+	ctx := context.Background()
+	pool, err := NewPool(ctx, testURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := Migrate(ctx, pool, 918273648, fstest.MapFS{"empty/README.md": {Data: []byte("empty")}}, "empty"); err != nil {
+		t.Fatal(err)
+	}
+	fsys := fstest.MapFS{
+		"atomic/atomic_01.sql": {Data: []byte(`CREATE TABLE atomic_migration_test (id int);`)},
+		"atomic/atomic_02.sql": {Data: []byte(`INVALID SQL;`)},
+	}
+	if err := Migrate(ctx, pool, 918273648, fsys, "atomic"); err == nil {
+		t.Fatal("expected migration failure")
+	}
+	var table *string
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('atomic_migration_test')::text`).Scan(&table); err != nil {
+		t.Fatal(err)
+	}
+	if table != nil {
+		t.Fatalf("failed migration left table %s", *table)
+	}
+	var versions int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations WHERE version LIKE 'atomic_%'`).Scan(&versions); err != nil {
+		t.Fatal(err)
+	}
+	if versions != 0 {
+		t.Fatalf("failed migration recorded %d versions", versions)
+	}
+}
+
+func TestMigrateCancelledLockDoesNotBlockNextRun(t *testing.T) {
+	ctx := context.Background()
+	pool, err := NewPool(ctx, testURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	lock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(ctx)
+	const key = 918273649
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	fsys := fstest.MapFS{"empty/README.md": {Data: []byte("empty")}}
+	if err := Migrate(short, pool, key, fsys, "empty"); err == nil {
+		t.Fatal("expected cancellation")
+	}
+	if err := lock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	next, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := Migrate(next, pool, key, fsys, "empty"); err != nil {
+		t.Fatalf("migration after cancellation: %v", err)
+	}
+}

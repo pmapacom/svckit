@@ -3,6 +3,7 @@ package svckit
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -58,6 +59,10 @@ func readyHandler(ready func(context.Context) error) http.HandlerFunc {
 // HTTP/2 (h2c prior-knowledge — TLS is terminated at the edge), logs each request
 // as structured JSON, and shuts down gracefully on SIGINT/SIGTERM.
 func Serve(name, addr string, register func(mux *http.ServeMux), opts ...Option) error {
+	auth, err := loadServiceAuth(name)
+	if err != nil {
+		return fmt.Errorf("service authentication: %w", err)
+	}
 	var cfg serveConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -119,7 +124,7 @@ func Serve(name, addr string, register func(mux *http.ServeMux), opts ...Option)
 
 	srv := &http.Server{
 		Addr:      addr,
-		Handler:   withMiddleware(mux, name),
+		Handler:   withMiddleware(auth.wrap(mux), name),
 		Protocols: protocols,
 		// No Read/Write timeout: streams (message.Subscribe) are long-lived.
 		// IdleTimeout only reaps idle keep-alive connections between requests.
